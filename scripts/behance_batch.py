@@ -9,11 +9,10 @@ import json
 import math
 import os
 import re
-import subprocess
 import tempfile
 from pathlib import Path
 
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image
 
 WEBP_LIMIT = 16383
 CAPTURE = re.compile(r"(\d+)-behance-(\d+)(-hero)?\.webp")
@@ -80,17 +79,9 @@ def digest(path):
 
 
 def load_image(spec, base, background):
-    path = (base / spec["path"]).resolve()
     if "seconds" in spec:
-        timestamp = float(spec["seconds"])
-        if not math.isfinite(timestamp) or timestamp < 0:
-            raise ValueError("Video timestamp must be a finite, nonnegative number")
-        result = subprocess.run(
-            ["ffmpeg", "-v", "error", "-nostdin", "-ss", str(timestamp), "-i",
-             str(path), "-frames:v", "1", "-f", "image2pipe", "-vcodec", "png", "-"],
-            check=True, capture_output=True, timeout=90,
-        )
-        path = io.BytesIO(result.stdout)
+        raise ValueError("Video timestamps are unsupported; use author images only")
+    path = (base / spec["path"]).resolve()
     with Image.open(path) as image:
         index = spec.get("frame")
         if getattr(image, "is_animated", False) and index is None:
@@ -115,60 +106,25 @@ def layout(project, base, width, bg):
         if not math.isfinite(gap) or gap < 0:
             raise ValueError("gap_after must be finite and nonnegative")
         if "text" in block:
-            height = float(block["height"])
-            if not math.isfinite(height) or height <= 0:
-                raise ValueError("Text block height must be finite and positive")
-            frames.append((y, block))
-        else:
-            items = block["images"]
-            if not items:
-                raise ValueError("An image block must contain at least one image")
-            height = 0.0
-            for spec in items:
-                frame = load_image(spec, base, bg)
-                w = float(spec.get("width", width))
-                x = float(spec.get("x", (width - w) / 2))
-                if not all(map(math.isfinite, (w, x))) or w <= 0 or x < 0 or x + w > width:
-                    raise ValueError("Image lies outside the canvas")
-                h = frame.height * w / frame.width
-                height = max(height, h)
-                scales.append(frame.width / w)
-                frames.append((y, (x, w, h, frame)))
+            raise ValueError("Text blocks are unsupported; use author images only")
+        items = block["images"]
+        if not items:
+            raise ValueError("An image block must contain at least one image")
+        height = 0.0
+        for spec in items:
+            frame = load_image(spec, base, bg)
+            w = float(spec.get("width", width))
+            x = float(spec.get("x", (width - w) / 2))
+            if not all(map(math.isfinite, (w, x))) or w <= 0 or x < 0 or x + w > width:
+                raise ValueError("Image lies outside the canvas")
+            h = frame.height * w / frame.width
+            height = max(height, h)
+            scales.append(frame.width / w)
+            frames.append((y, (x, w, h, frame)))
         y += height + gap
     if not frames:
-        raise ValueError("No author blocks found")
-    return frames, y, min(scales, default=1)
-
-
-def draw_text(draw, width, top, scale, block):
-    size = float(block.get("size", 20))
-    if not math.isfinite(size) or size <= 0:
-        raise ValueError("Text size must be finite and positive")
-    font = ImageFont.truetype("DejaVuSans.ttf", max(1, round(size * scale)))
-    margin = round(width * 0.08)
-    align = block.get("align", "left")
-    if align not in {"left", "center"}:
-        raise ValueError("Text align must be left or center")
-    lines = []
-    for paragraph in block["text"].split("\n"):
-        line = ""
-        for word in paragraph.split():
-            candidate = f"{line} {word}" if line else word
-            if line and draw.textlength(candidate, font=font) > width - 2 * margin:
-                lines.append(line)
-                line = word
-            else:
-                line = candidate
-        lines.append(line)
-    if any(draw.textlength(line, font=font) > width - 2 * margin for line in lines):
-        raise ValueError("An unbroken text run is wider than the block")
-    step = max(1, round(size * scale * 1.4))
-    if step * len(lines) > round(float(block["height"]) * scale):
-        raise ValueError("Increase height for a text block that would be clipped")
-    for index, line in enumerate(lines):
-        x = margin if align == "left" else (width - draw.textlength(line, font=font)) / 2
-        draw.text((x, top + index * step), line, font=font, fill=block.get("color", "#696969"),
-                  anchor="lt")
+        raise ValueError("No author images found")
+    return frames, y, min(scales)
 
 
 def save_webp(image, path, lossless=False):
@@ -189,12 +145,7 @@ def build_project(project, stem, base, target):
     frames, height, scale = layout(project, base, width, bg)
     scale = min(scale, WEBP_LIMIT / max(width, height))
     canvas = Image.new("RGB", (max(1, round(width * scale)), max(1, round(height * scale))), bg)
-    draw = ImageDraw.Draw(canvas)
-    for y, item in frames:
-        if isinstance(item, dict):
-            draw_text(draw, canvas.width, round(y * scale), scale, item)
-            continue
-        x, w, h, frame = item
+    for y, (x, w, h, frame) in frames:
         left, top = round(x * scale), round(y * scale)
         size = (max(1, round((x + w) * scale) - left), max(1, round((y + h) * scale) - top))
         image = frame if frame.size == size else frame.resize(size, Image.Resampling.LANCZOS)
@@ -237,7 +188,7 @@ def build(directory, manifest, output):
         for project, stem in zip(projects, stems):
             try:
                 build_project(project, stem, manifest.parent, stage)
-            except (ValueError, OSError, KeyError, subprocess.SubprocessError) as exc:
+            except (ValueError, OSError, KeyError) as exc:
                 raise ValueError(f"{stem}: {exc}") from exc
         if digest(registry) != original:
             raise ValueError("Repository registry changed during build")
@@ -307,7 +258,7 @@ def main():
             build(args.screenshots, args.manifest, args.output)
         else:
             install(args.screenshots, args.output)
-    except (ValueError, OSError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+    except (ValueError, OSError, KeyError, TypeError) as exc:
         parser.exit(1, f"{exc}\n")
 
 
